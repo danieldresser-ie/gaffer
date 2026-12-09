@@ -804,6 +804,9 @@ IECoreScenePreview::Renderer::ObjectInterfacePtr outputObject( const std::string
 
 		std::map<IECore::MurmurHash, IECoreScenePreview::Renderer::PointInstancerSamples > resultsByChunk;
 
+		bool topologyMatches = true;
+		bool primvarsMatch = true;
+		size_t firstSampleTotalCount = 0;
 		for( auto &sample : samples )
 		{
 			// We flatten PointInstancers for several reasons :
@@ -821,15 +824,70 @@ IECoreScenePreview::Renderer::ObjectInterfacePtr outputObject( const std::string
 
 			auto chunks = PointInstancerAlgo::flatten( sample.get(), renderOptions, scene );
 
-			for( auto &[key, pointInstancer] : chunks )
+			if( !resultsByChunk.size() )
 			{
+				// First sample for the shutter
+				for( auto &[key, pointInstancer] : chunks )
+				{
+					resultsByChunk[key] = { pointInstancer };
+					firstSampleTotalCount += pointInstancer->getNumPoints();
+				}
+			}
+			else
+			{
+				size_t curSampleTotalCount = 0;
+				for( auto &[key, result] : resultsByChunk )
+				{
+					if( chunks.find( key ) == chunks.end() )
+					{
+						primvarsMatch = false;
+					}
+				}
 
-				IECoreScenePreview::Renderer::PointInstancerSamples &result =
-					resultsByChunk.try_emplace( key ).first->second;
+				for( auto &[key, pointInstancer] : chunks )
+				{
+					curSampleTotalCount += pointInstancer->getNumPoints();
 
-				result.push_back( pointInstancer );
+					auto existingChunk = resultsByChunk.find( key );
+					if( existingChunk != resultsByChunk.end() && primvarsMatch )
+					{
+						IECoreScenePreview::Renderer::PointInstancerSamples &result = existingChunk->second;
+						result.push_back( pointInstancer );
+					}
+				}
+
+				if( curSampleTotalCount != firstSampleTotalCount )
+				{
+					topologyMatches = false;
+					break;
+				}
 			}
 
+		}
+
+		if( !topologyMatches )
+		{
+			IECore::msg(
+				IECore::Msg::Warning,
+				"RendererAlgo::outputObject",
+				fmt::format(
+					"Topology mismatch during shutter for point instancer at location \"{}\","
+					" omitting motion blur for this point instancer",
+					name
+				)
+			);
+		}
+		else if( !primvarsMatch )
+		{
+			IECore::msg(
+				IECore::Msg::Warning,
+				"RendererAlgo::outputObject",
+				fmt::format(
+					"Instance attributes inconsistent across shutter for point instancer at location \"{}\","
+					" omitting motion blur for this point instancer",
+					name
+				)
+			);
 		}
 
 		CompoundObjectInterfacePtr results = new CompoundObjectInterface;
@@ -842,10 +900,70 @@ IECoreScenePreview::Renderer::ObjectInterfacePtr outputObject( const std::string
 				// Warning already emitted by `pointInstancerPrototypes()`.
 				continue;
 			}
-			results->objects.push_back( renderer->pointInstancer( name, samples, sampledObject.sampleTimes, prototypes, attributes ) );
+
+			if( !topologyMatches || !primvarsMatch )
+			{
+				results->objects.push_back( renderer->pointInstancer(
+					name, { samples[0] }, { sampledObject.sampleTimes[0] }, prototypes, attributes )
+				);
+			}
+			else
+			{
+				results->objects.push_back( renderer->pointInstancer( name, samples, sampledObject.sampleTimes, prototypes, attributes ) );
+			}
 		}
 
 		return results;
+	}
+
+	if( sampledObject.samples.size() > 1 )
+	{
+		const IECoreScene::Primitive* shutterOpenPrim = IECore::runTimeCast<const IECoreScene::Primitive>(
+			sampledObject.samples[0].get()
+		);
+
+		if( shutterOpenPrim )
+		{
+			// If we're rendering something with deformation blur that has topology, the topology must
+			// match between samples - otherwise give a nice warning here instead of getting a worse
+			// exception later.
+			IECore::MurmurHash topologyHash;
+			shutterOpenPrim->topologyHash( topologyHash );
+			bool topologyMatches = true;
+			for( size_t i = 1; i < sampledObject.samples.size(); i++ )
+			{
+				const IECoreScene::Primitive* prim = IECore::runTimeCast<const IECoreScene::Primitive>(
+					sampledObject.samples[i].get()
+				);
+				IECore::MurmurHash currentTopologyHash;
+				if( prim )
+				{
+					prim->topologyHash( currentTopologyHash );
+				}
+				if( !prim || currentTopologyHash != topologyHash )
+				{
+					topologyMatches = false;
+					break;
+				}
+			}
+
+			if( !topologyMatches )
+			{
+				IECore::msg(
+					IECore::Msg::Warning,
+					"RendererAlgo::outputObject",
+					fmt::format(
+						"Topology mismatch during shutter for location \"{}\","
+						" omitting deformation blur for this location",
+						name
+					)
+				);
+
+				return renderer->object(
+					name, { sampledObject.samples[0] }, { sampledObject.sampleTimes[0] }, attributes
+				);
+			}
+		}
 	}
 
 	return renderer->object( name, sampledObject.samples, sampledObject.sampleTimes, attributes );
